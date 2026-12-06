@@ -12,6 +12,7 @@ module with the moev2 owners (@qli88). See aiter/moev2/README.md.
 """
 
 import functools
+import os
 
 import torch
 
@@ -261,40 +262,8 @@ def _mxfp4_a4w4_stage1(
 
     # -- gemm1: A_q x w1 -> inter (packed MXFP4, sorted layout) ----------
     # The flydsl port reads/writes D_INTER directly (no K-pad tail to zero).
-    BM_MIN = 64
-    inter_cols = D_INTER if out_dtype == "fp8" else D_INTER // 2
-    inter_scale_cols = D_INTER // 32
-    inter_scale_bytes = max_sorted * max((1024 // BM_MIN) * 4, inter_scale_cols * 2)
-    from aiter.ops.flydsl.kernels.mxfp4_gemm_common import kas_per_chunk_dw_for
-
-    chunk_bytes = kas_per_chunk_dw_for(D_INTER) * 4
-    if native_scale_layout:
-        # The native BM16 layout addresses one *padded* chunk per M block:
-        # kas_per_chunk_dw_for pads scale-N up to a multiple of 8 columns, so
-        # the kernel's stride between chunks exceeds inter_scale_cols whenever
-        # D_INTER // 32 is not a multiple of 8. Sizing on the unpadded width
-        # under-allocates and the last blocks write past the buffer (D_INTER=1408
-        # spans 49152 B where the unpadded figure gives 45056 B).
-        chunks = (max_sorted + BM - 1) // BM
-        inter_scale_bytes = max(inter_scale_bytes, chunks * chunk_bytes)
-    else:
-        # Regular chunks pack 32 rows. Expose their physical column stride so
-        # consumers deriving the chunk stride from tensor metadata read it as-is.
-        inter_scale_cols = _padded_scale_cols(D_INTER)
-        inter_scale_bytes = max(
-            inter_scale_bytes, ((max_sorted + 31) // 32) * chunk_bytes
-        )
-    inter_dtype = dtypes.fp8 if out_dtype == "fp8" else torch.uint8
-    inter_sorted_quant = torch.empty(
-        (max_sorted, inter_cols), device=device, dtype=inter_dtype
-    )
-    inter_scale_rows = (inter_scale_bytes + inter_scale_cols - 1) // inter_scale_cols
-    inter_scale_rows = (inter_scale_rows + 31) // 32 * 32
-    inter_scale_dtype = dtypes.fp8_e8m0 if out_dtype == "fp8" else torch.uint8
-    inter_sorted_shuffled_scale = torch.empty(
-        (inter_scale_rows, inter_scale_cols),
-        device=device,
-        dtype=inter_scale_dtype,
+    inter_sorted_quant, inter_sorted_shuffled_scale = _mxfp4_stage1_inter_buffers(
+        max_sorted, D_INTER, BM, out_dtype, native_scale_layout, device
     )
 
     from aiter.ops.flydsl.mxfp4_gemm1_kernels import flydsl_mxfp4_gemm1
@@ -336,6 +305,48 @@ def _mxfp4_a4w4_stage1(
         num_waves=num_waves,
         k_wave=k_wave,
         bf16_act_quant=_p1["bf16_act_quant"],
+    )
+    return inter_sorted_quant, inter_sorted_shuffled_scale
+
+
+def _mxfp4_stage1_inter_buffers(
+    max_sorted, D_INTER, BM, out_dtype, native_scale_layout, device
+):
+    """GEMM1's sorted intermediate payload and E8M0 scale buffers."""
+    BM_MIN = 64
+    inter_cols = D_INTER if out_dtype == "fp8" else D_INTER // 2
+    inter_scale_cols = D_INTER // 32
+    inter_scale_bytes = max_sorted * max((1024 // BM_MIN) * 4, inter_scale_cols * 2)
+    from aiter.ops.flydsl.kernels.mxfp4_gemm_common import kas_per_chunk_dw_for
+
+    chunk_bytes = kas_per_chunk_dw_for(D_INTER) * 4
+    if native_scale_layout:
+        # The native BM16 layout addresses one *padded* chunk per M block:
+        # kas_per_chunk_dw_for pads scale-N up to a multiple of 8 columns, so
+        # the kernel's stride between chunks exceeds inter_scale_cols whenever
+        # D_INTER // 32 is not a multiple of 8. Sizing on the unpadded width
+        # under-allocates and the last blocks write past the buffer (D_INTER=1408
+        # spans 49152 B where the unpadded figure gives 45056 B).
+        chunks = (max_sorted + BM - 1) // BM
+        inter_scale_bytes = max(inter_scale_bytes, chunks * chunk_bytes)
+    else:
+        # Regular chunks pack 32 rows. Expose their physical column stride so
+        # consumers deriving the chunk stride from tensor metadata read it as-is.
+        inter_scale_cols = _padded_scale_cols(D_INTER)
+        inter_scale_bytes = max(
+            inter_scale_bytes, ((max_sorted + 31) // 32) * chunk_bytes
+        )
+    inter_dtype = dtypes.fp8 if out_dtype == "fp8" else torch.uint8
+    inter_sorted_quant = torch.empty(
+        (max_sorted, inter_cols), device=device, dtype=inter_dtype
+    )
+    inter_scale_rows = (inter_scale_bytes + inter_scale_cols - 1) // inter_scale_cols
+    inter_scale_rows = (inter_scale_rows + 31) // 32 * 32
+    inter_scale_dtype = dtypes.fp8_e8m0 if out_dtype == "fp8" else torch.uint8
+    inter_sorted_shuffled_scale = torch.empty(
+        (inter_scale_rows, inter_scale_cols),
+        device=device,
+        dtype=inter_scale_dtype,
     )
     return inter_sorted_quant, inter_sorted_shuffled_scale
 
@@ -705,6 +716,141 @@ def _mxfp4_a4w4_stage2_fw(
     if out is not moe_out:
         moe_out.copy_(out)
     return moe_out
+
+
+def mxfp4_fused_decode_rows():
+    """Inclusive token range for the one-launch decode MoE, or None when it is off.
+
+    ``AITER_MXMOE_FUSED_DECODE=1`` turns it on for the token counts in
+    ``AITER_MXMOE_FUSED_DECODE_ROWS`` (``lo-hi``, default ``16-48``).
+    """
+    if os.environ.get("AITER_MXMOE_FUSED_DECODE", "0") != "1":
+        return None
+    lo, hi = os.environ.get("AITER_MXMOE_FUSED_DECODE_ROWS", "16-48").split("-")
+    return int(lo), int(hi)
+
+
+@functools.cache
+def mxfp4_fused_decode_supported(kernel_name1, kernel_name2, native_scale_layout):
+    """Whether a tuned stage pair can run as the one-launch decode kernel.
+
+    That kernel covers the inline-quant BM16 GEMM1 with a native-scale FP8
+    intermediate and the layout-v2 BM16 atomic bf16 GEMM2.
+    """
+    try:
+        p1 = _parse_mxfp4_g1_kname(kernel_name1)
+    except (KeyError, TypeError, ValueError):
+        return False
+    p2 = parse_flydsl_v2_gemm2_kernel(kernel_name2)
+    return (
+        p2 is not None
+        and bool(native_scale_layout)
+        and p1["BM"] == 16
+        and p1["inline_quant"]
+        and p1["a_dtype"] == "fp8"
+        and p1["out_dtype"] == "fp8"
+        and p1["num_waves"] == 4
+        and p1["k_wave"] == 1
+        and not p1["splitk"]
+        and not p1["bf16_act_quant"]
+        and p2["a_dtype"] == "fp8"
+        and p2["b_dtype"] == "fp4"
+        and p2["out_dtype"] == "bf16"
+        and p2["tile_m"] == 16
+        and p2["sort_block_m"] in (0, 16)
+        and p2["epilog"] == "atomic"
+        and not p2["persist"]
+    )
+
+
+def _mxfp4_fused_decode_fw(
+    hidden_states,
+    w1,
+    w2,
+    sorted_token_ids,
+    sorted_expert_ids,
+    num_valid_ids,
+    moe_out,
+    topk,
+    *,
+    kernelName1,
+    kernelName2,
+    interleave,
+    w1_scale,
+    w2_scale,
+    sorted_weights,
+    m_indices=None,
+    swiglu_limit=None,
+    situ_beta=1.0,
+    situ_linear_beta=1.0,
+    post_misched=False,
+    **_kwargs,
+):
+    """GEMM1 and GEMM2 of a :func:`mxfp4_fused_decode_supported` pair in one launch.
+
+    Same inputs as ``_mxfp4_a4w4_stage1_fw`` followed by ``_mxfp4_a4w4_stage2_fw``,
+    with a zeroed ``moe_out``. Returns False, launching nothing, when this call
+    must take the two-launch path instead.
+    """
+    from aiter.ops.flydsl.mxfp4_moe_fused_decode_kernels import (
+        flydsl_mxfp4_moe_fused_decode,
+    )
+
+    if hidden_states.dtype != dtypes.bf16 or sorted_weights is None:
+        return False
+    p1 = _parse_mxfp4_g1_kname(kernelName1)
+    p2 = parse_flydsl_v2_gemm2_kernel(kernelName2)
+    inter_real = getattr(w2, "inter_real", None)
+    if w1.element_size() == 1 and w1.dtype != torch.uint8:
+        w1 = w1.view(torch.uint8)
+    if w2.element_size() == 1 and w2.dtype != torch.uint8:
+        w2 = w2.view(torch.uint8)
+    NE = w1.shape[0]
+    D_HIDDEN = w2.shape[1]
+    D_INTER = w1.shape[1] // 2
+    if inter_real is not None and inter_real != D_INTER:
+        return False
+    if m_indices is None:
+        m_indices = (sorted_token_ids & 0xFFFFFF).contiguous()
+    inter_sorted_quant, inter_sorted_scale = _mxfp4_stage1_inter_buffers(
+        sorted_token_ids.shape[0], D_INTER, 16, "fp8", True, hidden_states.device
+    )
+    return flydsl_mxfp4_moe_fused_decode(
+        hidden_states=hidden_states,
+        w1_u8=w1,
+        w1_scale_u8=_mxfp4_scale_u8(w1_scale),
+        w2_u8=w2,
+        w2_scale_u8=_mxfp4_scale_u8(w2_scale),
+        sorted_token_ids=sorted_token_ids,
+        sorted_weights=sorted_weights,
+        sorted_expert_ids=sorted_expert_ids,
+        num_valid_ids=num_valid_ids,
+        m_indices=m_indices,
+        inter_sorted_quant=_mxfp4_scale_u8(inter_sorted_quant),
+        inter_sorted_shuffled_scale=_mxfp4_scale_u8(inter_sorted_scale),
+        out=moe_out,
+        topk=topk,
+        NE=NE,
+        D_HIDDEN=D_HIDDEN,
+        D_INTER=D_INTER,
+        BN1=p1["BN"],
+        BK1=p1["BK"],
+        use_nt1=p1["use_nt"],
+        prefetch_hidden=p1["prefetch_hidden"],
+        interleave=interleave,
+        xcd_swizzle=p1["xcd_swizzle"],
+        act=p1["act"],
+        situ_beta=float(situ_beta),
+        situ_linear_beta=float(situ_linear_beta),
+        swiglu_limit=_get_flydsl_moe_kernels().runtime_swiglu_limit(
+            swiglu_limit, p1["act"]
+        ),
+        BN2=p2["tile_n"],
+        BK2=p2["tile_k"],
+        use_nt2=p2["use_nt"],
+        g2_bf16_lds=p2["bf16_lds"],
+        post_misched=post_misched,
+    )
 
 
 def _mxmoe_gemm2_sort_block_m(kernel_name2, sort_block_m):

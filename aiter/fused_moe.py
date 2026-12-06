@@ -131,9 +131,12 @@ from aiter.moev2.segments.mxmoe import (  # noqa: F401
     _mxfp4_a4w4_stage1_fw,
     _mxfp4_a4w4_stage2,
     _mxfp4_a4w4_stage2_fw,
+    _mxfp4_fused_decode_fw,
     _mxfp4_inline_sort_unsupported,
     _mxmoe_gemm2_sort_block_m,
     _padded_scale_cols,
+    mxfp4_fused_decode_rows,
+    mxfp4_fused_decode_supported,
 )
 from aiter.moev2.segments.opus import _opus_stage2_fp8_enabled
 
@@ -4980,6 +4983,49 @@ def fused_moe_2stages(
         extra_stage1_args["m_indices"] = m_indices
         extra_stage1_args["moe_buf"] = _sort_moe_buf
         extra_stage2_args["reverse_sorted"] = reverse_sorted
+    fused_decode_rows = (
+        mxfp4_fused_decode_rows()
+        if stage1_func is _mxfp4_a4w4_stage1_fw
+        and stage2_func is _mxfp4_a4w4_stage2_fw
+        else None
+    )
+    if (
+        fused_decode_rows is not None
+        and fused_decode_rows[0] <= token_num <= fused_decode_rows[1]
+        and _stage2_override is None
+        and kernel_bench_callable is None
+        and not doweight_stage1
+        and num_local_tokens is None
+        and expert_mask is None
+        and "bias1" not in extra_stage1_args
+        and "bias2" not in extra_stage2_args
+        and mxfp4_fused_decode_supported(
+            metadata.stage1.keywords["kernelName1"],
+            stage2_keywords.get("kernelName2", ""),
+            metadata.stage1.keywords.get("native_scale_layout"),
+        )
+        and _mxfp4_fused_decode_fw(
+            a1,
+            w1,
+            w2,
+            sorted_ids,
+            sorted_expert_ids,
+            num_valid_ids,
+            moe_out,
+            topk,
+            kernelName1=metadata.stage1.keywords["kernelName1"],
+            kernelName2=stage2_keywords["kernelName2"],
+            interleave=metadata.stage1.keywords["interleave"],
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            sorted_weights=sorted_weights,
+            m_indices=extra_stage1_args.get("m_indices"),
+            swiglu_limit=extra_stage1_args.get("swiglu_limit"),
+            situ_beta=extra_stage1_args.get("situ_beta", 1.0),
+            situ_linear_beta=extra_stage1_args.get("situ_linear_beta", 1.0),
+        )
+    ):
+        return moe_out
     _stage1_call = functools.partial(
         metadata.stage1,
         a1,
