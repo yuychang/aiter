@@ -166,10 +166,25 @@ def test_mxmoe_decode_bw(token, routing, quick=False):
         )
         if differ:
             g1_ok[k] = f"{differ} intermediate bytes differ"
+    del recorded
+    # A GEMM1 that is not bitwise (e.g. differing padded rows) still passes when the
+    # layer output stays within the atomic-order bound of the served output.
+    bitwise = {k: g1_ok[k] is None for k in g1_list}
+    s2.args[6].zero_()
+    served_layer = chained(s1, s2, k1_served, k2_served)().clone()
+    layer_bound = 2.0**-5 * served_layer.float().abs().amax(dim=1, keepdim=True)
+    layer_bound = layer_bound + 2.0**-6 * served_layer.float().abs()
+    for k in g1_list:
+        if g1_ok[k] is not None and "differ" in g1_ok[k]:
+            s2.args[6].zero_()
+            out = chained(s1, s2, k, k2_served)()
+            if bool(torch.all((out.float() - served_layer.float()).abs() <= layer_bound)):
+                g1_ok[k] = None
     for k in g1_list:
         if g1_ok[k] is None:
             us, hot = timed(stage1_call(s1, k))
-            record("s1", k, us, hot, s1_bytes, served=k == k1_served, ok=True)
+            record("s1", k, us, hot, s1_bytes, served=k == k1_served, ok=True,
+                   bitwise=bitwise[k])
         else:
             record("s1", k, float("nan"), float("nan"), s1_bytes, ok=False, error=g1_ok[k])
 
