@@ -730,6 +730,21 @@ def mxfp4_fused_decode_rows():
     return int(lo), int(hi)
 
 
+def mxfp4_fused_decode_tuning():
+    """Experimental overrides of the one-launch decode kernel: (BN1, BN2, poll).
+
+    ``AITER_MXMOE_FUSED_DECODE_BN1`` / ``_BN2`` replace the tuned GEMM1 / GEMM2
+    tile widths (0 keeps the tuned one); ``AITER_MXMOE_FUSED_DECODE_POLL=1``
+    makes every GEMM2 lane poll without an acquire fence.
+    """
+    env = os.environ.get
+    return (
+        int(env("AITER_MXMOE_FUSED_DECODE_BN1", "0")),
+        int(env("AITER_MXMOE_FUSED_DECODE_BN2", "0")),
+        env("AITER_MXMOE_FUSED_DECODE_POLL", "0") == "1",
+    )
+
+
 @functools.cache
 def mxfp4_fused_decode_supported(kernel_name1, kernel_name2, native_scale_layout):
     """Whether a tuned stage pair can run as the one-launch decode kernel.
@@ -815,6 +830,7 @@ def _mxfp4_fused_decode_fw(
     inter_sorted_quant, inter_sorted_scale = _mxfp4_stage1_inter_buffers(
         sorted_token_ids.shape[0], D_INTER, 16, "fp8", True, hidden_states.device
     )
+    bn1, bn2, poll = mxfp4_fused_decode_tuning()
     return flydsl_mxfp4_moe_fused_decode(
         hidden_states=hidden_states,
         w1_u8=w1,
@@ -833,7 +849,7 @@ def _mxfp4_fused_decode_fw(
         NE=NE,
         D_HIDDEN=D_HIDDEN,
         D_INTER=D_INTER,
-        BN1=p1["BN"],
+        BN1=bn1 or p1["BN"],
         BK1=p1["BK"],
         use_nt1=p1["use_nt"],
         prefetch_hidden=p1["prefetch_hidden"],
@@ -845,11 +861,12 @@ def _mxfp4_fused_decode_fw(
         swiglu_limit=_get_flydsl_moe_kernels().runtime_swiglu_limit(
             swiglu_limit, p1["act"]
         ),
-        BN2=p2["tile_n"],
+        BN2=bn2 or p2["tile_n"],
         BK2=p2["tile_k"],
         use_nt2=p2["use_nt"],
         g2_bf16_lds=p2["bf16_lds"],
         post_misched=post_misched,
+        poll_all_lanes=poll,
     )
 
 

@@ -71,6 +71,7 @@ def compile_mxfp4_moe_fused_decode(
     g2_bf16_lds=None,
     HIDDEN_MAX=8192,
     post_misched=False,
+    poll_all_lanes=False,
 ):
     """Compile the fused BM16 FP8-intermediate decode kernel.
 
@@ -78,6 +79,13 @@ def compile_mxfp4_moe_fused_decode(
     intermediate and the layout-v2 BM16 atomic bf16 GEMM2, no bias, no EP.
     ``post_misched`` sets LLVM's post-RA scheduler for the whole kernel: the
     standalone GEMM2 disables it at BM16, the standalone GEMM1 keeps it.
+
+    ``poll_all_lanes``: every lane of a GEMM2 tile polls its ready counter with
+    a device-coherent load, with no barrier and no acquire fence. Plain loads
+    then see GEMM1's write-through stores because every 128-byte line of the
+    intermediate (6144 payload and 512 scale bytes per M block) belongs to one
+    M block, nothing reads it in this launch before its producers count in,
+    and the dispatch invalidates L2 at kernel start.
     """
     if BM != 16 or SBM != 16:
         raise AssertionError(f"fused decode needs BM=SBM=16, got BM={BM} SBM={SBM}")
@@ -118,6 +126,7 @@ def compile_mxfp4_moe_fused_decode(
         name = (
             f"mxmoe_fused_decode_{plan1.name_suffix}_bn2{BN2}_bk2{BK2}"
             f"{'_nt2' if use_nt2 else ''}{'' if post_misched else '_nopm'}"
+            f"{'_poll' if poll_all_lanes else ''}"
         )
 
         @flyc.kernel(name=name, known_block_size=[block_threads, 1, 1])
@@ -229,18 +238,19 @@ def compile_mxfp4_moe_fused_decode(
                     m_block = _udiv(unit, NUM_N2)
                     n_block = unit - m_block * fx.Int32(NUM_N2)
                     ready = arg_ready + fx.Int64(m_block) * fx.Int64(READY_STRIDE * 4)
-                    if tid == fx.Int32(0):
+                    top_up_add = (n_block == fx.Int32(0)).select(
+                        fx.Int32(top_up), fx.Int32(1)
+                    )
+                    if const_expr(poll_all_lanes):
                         _wait_ready(ready, NUM_N1)
-                        # Past the wait the top-up cannot release anyone early;
-                        # it only returns the low bits to zero for the next launch.
-                        comm_ops.atomic_add_agent_one_as(
-                            ready,
-                            (n_block == fx.Int32(0)).select(
-                                fx.Int32(top_up), fx.Int32(1)
-                            ),
-                        )
-                        comm_ops.fence_agent_acquire()
-                    gpu.barrier()
+                    else:
+                        if tid == fx.Int32(0):
+                            _wait_ready(ready, NUM_N1)
+                            # Past the wait the top-up cannot release anyone early;
+                            # it only returns the low bits to zero for the next launch.
+                            comm_ops.atomic_add_agent_one_as(ready, top_up_add)
+                            comm_ops.fence_agent_acquire()
+                        gpu.barrier()
                     emit_gemm2_tile(
                         arg_inter,
                         arg_inter_scale,
@@ -261,6 +271,12 @@ def compile_mxfp4_moe_fused_decode(
                         i32_hidden,
                         lds2,
                     )
+                    if const_expr(poll_all_lanes):
+                        # The last top-up returns the low bits to zero, so it
+                        # waits until every wave of this tile is past its poll.
+                        gpu.barrier()
+                        if tid == fx.Int32(0):
+                            comm_ops.atomic_add_agent_one_as(ready, top_up_add)
 
         def launch(
             arg_hidden: fx.Int64,
