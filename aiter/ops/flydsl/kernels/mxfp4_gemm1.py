@@ -1654,8 +1654,12 @@ def gemm1_compile_plan(
     num_waves=4,
     k_wave=1,
     bf16_act_quant=False,
+    k_stages=0,
 ):
-    """Validate a GEMM1 config; return its pipeline depth, LDS, symbol and LLVM options."""
+    """Validate a GEMM1 config; return its pipeline depth, LDS, symbol and LLVM options.
+
+    ``k_stages`` > 0 overrides ``default_k_stages`` and tags the symbol ``_ks<N>``.
+    """
     try:
         _assert_supported(
             D_HIDDEN=D_HIDDEN,
@@ -1705,9 +1709,14 @@ def gemm1_compile_plan(
             kmchunks_for(BM) % epi_splits == 0
         ), f"epi_splits={epi_splits} does not divide BM={BM} evenly"
 
-    k_stages = default_k_stages(
-        BM, BN, KH_TILE, K_TILES_TOTAL, N_OUT, k_wave, epi_splits
-    )
+    k_stages_override = k_stages
+    if k_stages_override:
+        assert not (BM == 128 and BN != 256), "k_stages override needs kAStages > k_stages"
+        k_stages = k_stages_override
+    else:
+        k_stages = default_k_stages(
+            BM, BN, KH_TILE, K_TILES_TOTAL, N_OUT, k_wave, epi_splits
+        )
     assert (
         1 <= k_stages <= K_TILES_TOTAL // k_wave
     ), f"k_stages must be in [1, {K_TILES_TOTAL // k_wave}], got {k_stages}"
@@ -1751,6 +1760,8 @@ def gemm1_compile_plan(
         name_suffix += f"_kw{k_wave}"
     if epi_splits > 1:
         name_suffix += f"_es{epi_splits}"
+    if k_stages_override:
+        name_suffix += f"_ks{k_stages}"
     if bf16_act_quant:
         name_suffix += "_bf16q"
 
@@ -1798,6 +1809,7 @@ def compile_gemm1_a4w4_port(
     num_waves=4,
     k_wave=1,
     bf16_act_quant=False,
+    k_stages=0,
 ):
     """Compile GEMM1 with expert-sorted output."""
     plan = gemm1_compile_plan(
@@ -1823,6 +1835,7 @@ def compile_gemm1_a4w4_port(
         num_waves=num_waves,
         k_wave=k_wave,
         bf16_act_quant=bf16_act_quant,
+        k_stages=k_stages,
     )
     N_OUT = plan.N_OUT
     NUM_N_BLOCKS = plan.NUM_N_BLOCKS

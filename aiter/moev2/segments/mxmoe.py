@@ -305,6 +305,7 @@ def _mxfp4_a4w4_stage1(
         num_waves=num_waves,
         k_wave=k_wave,
         bf16_act_quant=_p1["bf16_act_quant"],
+        k_stages=_p1.get("k_stages", 0),
     )
     return inter_sorted_quant, inter_sorted_shuffled_scale
 
@@ -766,6 +767,7 @@ def mxfp4_fused_decode_supported(kernel_name1, kernel_name2, native_scale_layout
         and p1["out_dtype"] == "fp8"
         and p1["num_waves"] == 4
         and p1["k_wave"] == 1
+        and not p1["k_stages"]
         and not p1["splitk"]
         and not p1["bf16_act_quant"]
         and p2["a_dtype"] == "fp8"

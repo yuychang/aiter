@@ -7,6 +7,7 @@ import re
 _MXMOE_NUMERIC_TOKENS = {
     "SK": "kSplitK",
     "KW": "k_wave",
+    "KS": "k_stages",
     "XCD": "xcd_swizzle",
 }
 _MXMOE_G1_FLAG_TOKENS = {
@@ -130,6 +131,8 @@ def _parse_mxfp4_g1_kname_cached(kname: str) -> dict:
         "act": act,
         "num_waves": 2 if "W2" in flags else 4,
         "k_wave": nums.get("k_wave", 1),
+        # Weight-load pipeline depth; 0 keeps default_k_stages.
+        "k_stages": nums.get("k_stages", 0),
         "bf16_act_quant": "BF16Q" in flags,
     }
 
