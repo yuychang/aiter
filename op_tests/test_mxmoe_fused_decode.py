@@ -309,10 +309,12 @@ def test_mxmoe_fused_decode(token, routing):
     assert mxmoe.mxfp4_fused_decode_supported(
         k1, k2, s1.keywords.get("native_scale_layout")
     ), f"served pair not fusable: {k1} / {k2}"
+    bn1, bn2, poll = mxmoe.mxfp4_fused_decode_tuning()
     ret = {
         "gfx": get_gfx_runtime(),
         "experts": topk_ids.unique().numel(),
         "g1": k1.removeprefix("flydsl_mxmoe_g1_a8w4_"),
+        "fused bn1/bn2/poll": f"{bn1 or 'tuned'}/{bn2 or 'tuned'}/{int(poll)}",
     }
 
     # The intermediate GEMM1 writes: served vs fused, in sentinel-filled buffers.
@@ -363,6 +365,9 @@ def test_mxmoe_fused_decode(token, routing):
     flush = torch.empty(FLUSH_BYTES, dtype=torch.uint8)
     fused_scratch = torch.zeros((token, DIM), dtype=dtypes.bf16)
     candidates = {
+        # Each served stage alone; stage 2 reads the intermediate of the captured call.
+        "served_s1": s1,
+        "served_s2": s2,
         "served": lambda: served_kernels(s1, s2),
         "fused": lambda: fused_kernel(s1, s2, fused_scratch),
         "fused_pm": lambda: fused_kernel(s1, s2, fused_scratch, post_misched=True),
