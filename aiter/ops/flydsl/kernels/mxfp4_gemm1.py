@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2025-2026 FlyDSL Project Contributors
 
+from typing import NamedTuple
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -99,7 +100,14 @@ def _gemm1_body(
     epi_splits=1,
     k_stages=kStages,
     bf16_act_quant=False,
+    out_cache_modifier=0,
 ):
+    # out_cache_modifier: cache policy of the intermediate payload and scale
+    # stores; a nonzero policy (sc0|sc1) lets a consumer in the same launch
+    # read them from another XCD. 0 keeps the standalone kernel's stores.
+    assert out_cache_modifier == 0 or (
+        BM == 16 and native_scale_layout and out_dtype == "fp8"
+    ), "out_cache_modifier needs the native BM16 FP8 intermediate"
     # A-code tile bytes/row: fp4 packs 2 codes/byte (BK/2); fp8 is 1 B/elem (BK).
     KH_TILE = BK if a_dtype == "fp8" else BK // 2
     K_HALF = k_half_for(K)
@@ -1293,6 +1301,7 @@ def _gemm1_body(
                     fx.Vector.from_elements([packed0, packed1], fx.Int32),
                     aqout_rsrc,
                     row_off + byte_pos,
+                    cache_modifier=out_cache_modifier,
                     offset_is_bytes=True,
                 )
             else:
@@ -1459,12 +1468,21 @@ def _gemm1_body(
                     )
                     # ikxdl selects one of the two disjoint 16-bit halves of
                     # the dword, so a narrow store replaces the atomic merge.
-                    _scalar_store(
-                        ascaleout_i16_tiles,
-                        dword_off * fx.Int32(2) + ikxdl,
-                        duplicated_scale,
-                        fx.Int16,
-                    )
+                    if const_expr(out_cache_modifier):
+                        buffer_ops.buffer_store(
+                            fx.Vector.from_elements([duplicated_scale], fx.Int16)[0],
+                            _buffer_rsrc(arg_ascaleout, 1 << 30),
+                            (dword_off * fx.Int32(2) + ikxdl) * fx.Int32(2),
+                            cache_modifier=out_cache_modifier,
+                            offset_is_bytes=True,
+                        )
+                    else:
+                        _scalar_store(
+                            ascaleout_i16_tiles,
+                            dword_off * fx.Int32(2) + ikxdl,
+                            duplicated_scale,
+                            fx.Int16,
+                        )
                 else:
                     # Generic v2 GEMM2 packs two BM16 blocks into one 32-row
                     # scale chunk.
@@ -1576,7 +1594,43 @@ def default_epi_splits(BM, BN, k_wave=1, num_waves=4):
     return 1
 
 
-def compile_gemm1_a4w4_port(
+NXCD = 8
+
+
+def gemm1_xcd_tile(pid, xq, xr, total_m_blocks, num_n_blocks, xcd_swizzle):
+    """GEMM1 tile of launch slot ``pid``: XCD-contiguous runs of grouped M blocks.
+
+    ``xq``/``xr`` are ``bound // NXCD`` and ``bound % NXCD`` for
+    ``bound = total_m_blocks * num_n_blocks``.
+    """
+    xc = _umod(pid, NXCD)
+    wgid = xc * xq + (xc < xr).select(xc, xr) + _udiv(pid, NXCD)
+    ng = fx.Int32(xcd_swizzle * num_n_blocks)
+    group_id = wgid // ng
+    first_pid_m = group_id * fx.Int32(xcd_swizzle)
+    remaining_m = total_m_blocks - first_pid_m
+    sw = fx.Int32(xcd_swizzle)
+    group_size_m = (remaining_m < sw).select(remaining_m, sw)
+    wig = wgid % ng
+    m_block = first_pid_m + (wig % group_size_m)
+    n_block = wig // group_size_m
+    return m_block * fx.Int32(num_n_blocks) + n_block
+
+
+class Gemm1Plan(NamedTuple):
+    """Compile-time constants of one GEMM1 specialization."""
+
+    N_OUT: int
+    NUM_N_BLOCKS: int
+    epi_splits: int
+    k_stages: int
+    lds_bytes: int
+    name_suffix: str
+    block_threads: int
+    llvm_opts: dict
+
+
+def gemm1_compile_plan(
     BM=32,
     use_nt=True,
     inline_quant=False,
@@ -1601,7 +1655,7 @@ def compile_gemm1_a4w4_port(
     k_wave=1,
     bf16_act_quant=False,
 ):
-    """Compile GEMM1 with expert-sorted output."""
+    """Validate a GEMM1 config; return its pipeline depth, LDS, symbol and LLVM options."""
     try:
         _assert_supported(
             D_HIDDEN=D_HIDDEN,
@@ -1700,7 +1754,83 @@ def compile_gemm1_a4w4_port(
     if bf16_act_quant:
         name_suffix += "_bf16q"
 
-    block_threads = num_waves * k_wave * 64
+    llvm_opts = {}
+    if k_stages == 1:
+        llvm_opts["amdgpu-sched-strategy"] = "iterative-minreg"
+    if a_dtype == "fp8":
+        # a8w4 stage 1: FlyDSL >= 0.5.5 (new LLVM) loses 3-5% on large shapes; reverse
+        # local assignment recovers it. a4w4 keeps the defaults.
+        llvm_opts["greedy-reverse-local-assignment"] = True
+
+    return Gemm1Plan(
+        N_OUT=N_OUT,
+        NUM_N_BLOCKS=NUM_N_BLOCKS,
+        epi_splits=epi_splits,
+        k_stages=k_stages,
+        lds_bytes=lds_bytes,
+        name_suffix=name_suffix,
+        block_threads=num_waves * k_wave * 64,
+        llvm_opts=llvm_opts,
+    )
+
+
+def compile_gemm1_a4w4_port(
+    BM=32,
+    use_nt=True,
+    inline_quant=False,
+    *,
+    prefetch_hidden=False,
+    D_HIDDEN,
+    D_INTER,
+    NE,
+    BN=256,
+    BK=256,
+    interleave=False,
+    xcd_swizzle=0,
+    a_dtype="fp4",
+    out_dtype="fp4",
+    act="silu",
+    situ_beta=1.0,
+    situ_linear_beta=1.0,
+    swiglu_limit=7.0,
+    enable_bias=False,
+    native_scale_layout=False,
+    num_waves=4,
+    k_wave=1,
+    bf16_act_quant=False,
+):
+    """Compile GEMM1 with expert-sorted output."""
+    plan = gemm1_compile_plan(
+        BM,
+        use_nt,
+        inline_quant,
+        prefetch_hidden=prefetch_hidden,
+        D_HIDDEN=D_HIDDEN,
+        D_INTER=D_INTER,
+        NE=NE,
+        BN=BN,
+        BK=BK,
+        interleave=interleave,
+        xcd_swizzle=xcd_swizzle,
+        a_dtype=a_dtype,
+        out_dtype=out_dtype,
+        act=act,
+        situ_beta=situ_beta,
+        situ_linear_beta=situ_linear_beta,
+        swiglu_limit=swiglu_limit,
+        enable_bias=enable_bias,
+        native_scale_layout=native_scale_layout,
+        num_waves=num_waves,
+        k_wave=k_wave,
+        bf16_act_quant=bf16_act_quant,
+    )
+    N_OUT = plan.N_OUT
+    NUM_N_BLOCKS = plan.NUM_N_BLOCKS
+    epi_splits = plan.epi_splits
+    k_stages = plan.k_stages
+    lds_bytes = plan.lds_bytes
+    name_suffix = plan.name_suffix
+    block_threads = plan.block_threads
 
     @fx.struct
     class SharedStorage:
@@ -1736,27 +1866,14 @@ def compile_gemm1_a4w4_port(
         total_m_blocks = cumsum0 // fx.Int32(BM)
         bound = total_m_blocks * fx.Int32(NUM_N_BLOCKS)
 
-        NXCD = 8
         xq = _udiv(bound, NXCD)
         xr = _umod(bound, NXCD)
 
-        def _xcd(pid):
-            xc = _umod(pid, NXCD)
-            wgid = xc * xq + (xc < xr).select(xc, xr) + _udiv(pid, NXCD)
-            ng = fx.Int32(xcd_swizzle * NUM_N_BLOCKS)
-            group_id = wgid // ng
-            first_pid_m = group_id * fx.Int32(xcd_swizzle)
-            remaining_m = total_m_blocks - first_pid_m
-            sw = fx.Int32(xcd_swizzle)
-            group_size_m = (remaining_m < sw).select(remaining_m, sw)
-            wig = wgid % ng
-            m_block = first_pid_m + (wig % group_size_m)
-            n_block = wig // group_size_m
-            return m_block * fx.Int32(NUM_N_BLOCKS) + n_block
-
         if bx_i32 < bound:
             if const_expr(xcd_swizzle > 0):
-                tile = _xcd(bx_i32)
+                tile = gemm1_xcd_tile(
+                    bx_i32, xq, xr, total_m_blocks, NUM_N_BLOCKS, xcd_swizzle
+                )
             else:
                 tile = bx_i32
             _gemm1_body(
@@ -1841,13 +1958,6 @@ def compile_gemm1_a4w4_port(
             stream=stream,
         )
 
-    llvm_opts = {}
-    if k_stages == 1:
-        llvm_opts["amdgpu-sched-strategy"] = "iterative-minreg"
-    if a_dtype == "fp8":
-        # a8w4 stage 1: FlyDSL >= 0.5.5 (new LLVM) loses 3-5% on large shapes; reverse
-        # local assignment recovers it. a4w4 keeps the defaults.
-        llvm_opts["greedy-reverse-local-assignment"] = True
-    if llvm_opts:
-        launch_gemm1.compile_hints = {"llvm_options": llvm_opts}
+    if plan.llvm_opts:
+        launch_gemm1.compile_hints = {"llvm_options": dict(plan.llvm_opts)}
     return launch_gemm1
