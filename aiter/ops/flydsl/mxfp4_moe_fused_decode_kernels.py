@@ -8,9 +8,11 @@ import torch
 
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
-# Ready-counter buffers by (device index, stream handle). A launch reads and
-# advances its stream's counters, so launches on one stream never overlap.
-# Replaced buffers stay alive: a captured graph keeps their address.
+# Ready-counter buffers by device index. Every launch on a device advances the
+# same counters, so two fused launches must never run concurrently on one
+# device (e.g. on two streams). Allocated on the first eager call, so a graph
+# captured on any stream after an eager warm-up can use them. Replaced buffers
+# stay alive: a captured graph keeps their address.
 _READY = {}
 _RETIRED = []
 _MIN_READY_BLOCKS = 4096
@@ -61,14 +63,14 @@ def _get_compiled_fused_decode(
     )
 
 
-def ready_counters(device, m_blocks, stream):
-    """The stream's zero-initialized ready counters for ``m_blocks`` M blocks.
+def ready_counters(device, m_blocks):
+    """The device's zero-initialized ready counters for ``m_blocks`` M blocks.
 
     Returns None when the buffer would have to grow during graph capture.
     """
     from .kernels.mxfp4_moe_fused_decode import READY_STRIDE
 
-    key = (device.index, stream.cuda_stream)
+    key = device.index
     buf = _READY.get(key)
     need = m_blocks * READY_STRIDE
     if buf is None or buf.numel() < need:
@@ -135,7 +137,7 @@ def flydsl_mxfp4_moe_fused_decode(
     n_tokens = hidden_states.shape[0]
     max_sorted = sorted_token_ids.shape[0]
     max_m_blocks = (max_sorted + BM - 1) // BM
-    ready = ready_counters(hidden_states.device, max_m_blocks, stream)
+    ready = ready_counters(hidden_states.device, max_m_blocks)
     if ready is None:
         return False
     launch = _get_compiled_fused_decode(
