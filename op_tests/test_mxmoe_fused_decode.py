@@ -15,28 +15,28 @@ import os
 os.environ.setdefault("AITER_SITUV2_A8W4", "1")
 os.environ.setdefault("AITER_FLYDSL_FORCE", "1")
 
-import argparse  # noqa: E402
-import contextlib  # noqa: E402
-import functools  # noqa: E402
-import itertools  # noqa: E402
-import statistics  # noqa: E402
+import argparse
+import contextlib
+import functools
+import itertools
+import statistics
 
-import pandas as pd  # noqa: E402
-import torch  # noqa: E402
+import pandas as pd
+import torch
 
-import aiter  # noqa: E402
-import aiter.fused_moe as fm  # noqa: E402
-from aiter import ActivationType, QuantType, dtypes  # noqa: E402
-from aiter.jit.utils.chip_info import get_gfx_runtime  # noqa: E402
-from aiter.moev2.reference.torch_moe import (  # noqa: E402
+import aiter
+import aiter.fused_moe as fm
+from aiter import ActivationType, QuantType, dtypes
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.moev2.reference.torch_moe import (
     torch_moe_stage1,
     torch_moe_stage2,
 )
-from aiter.moev2.segments import mxmoe  # noqa: E402
-from aiter.ops.flydsl.moe_common import GateMode  # noqa: E402
-from aiter.ops.quant import per_1x32_f8_scale_f8_quant  # noqa: E402
-from aiter.ops.shuffle import shuffle_scale, shuffle_weight  # noqa: E402
-from aiter.test_common import benchmark, checkAllclose  # noqa: E402
+from aiter.moev2.segments import mxmoe
+from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.quant import per_1x32_f8_scale_f8_quant
+from aiter.ops.shuffle import shuffle_scale, shuffle_weight
+from aiter.test_common import benchmark, checkAllclose
 
 torch.set_default_device("cuda")
 
@@ -351,7 +351,9 @@ def test_mxmoe_fused_decode(token, routing):
     assert torch.all(diff <= bound), "fused output outside the atomic-order bound"
     ret["fused-served max abs"] = diff.max().item()
     ret["fused-served max rel(row)"] = row_rel_err(fused_out, served_a)
-    ret["served-served max abs"] = (served_a.float() - served_b.float()).abs().max().item()
+    ret["served-served max abs"] = (
+        (served_a.float() - served_b.float()).abs().max().item()
+    )
 
     ref_err = {
         "served_moe": row_rel_err(served_a, ref),

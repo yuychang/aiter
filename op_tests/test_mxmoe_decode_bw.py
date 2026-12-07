@@ -23,19 +23,18 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import test_mxmoe_fused_decode as base  # noqa: E402  (sets the K3.1 env first)
+import argparse
+import functools
+import itertools
+import json
+import re
 
-import argparse  # noqa: E402
-import functools  # noqa: E402
-import itertools  # noqa: E402
-import json  # noqa: E402
-import re  # noqa: E402
+import pandas as pd
+import test_mxmoe_fused_decode as base
+import torch
 
-import pandas as pd  # noqa: E402
-import torch  # noqa: E402
-
-import aiter  # noqa: E402
-from aiter.jit.utils.chip_info import get_gfx_runtime  # noqa: E402
+import aiter
+from aiter.jit.utils.chip_info import get_gfx_runtime
 
 DIM, INTER, TOPK = base.DIM, base.INTER, base.TOPK
 PEAK_TBPS = 6.5
@@ -90,6 +89,7 @@ def stage2_call(s2, a2, a2_scale, kname):
 
 def chained(s1, s2, k1, k2):
     """Stage 1 then stage 2 on its fresh intermediate, as fused_moe_2stages runs them."""
+
     def run():
         a2, a2_scale = stage1_call(s1, k1)()
         return stage2_call(s2, a2, a2_scale, k2)()
@@ -113,7 +113,7 @@ def timed(fn):
     return base.graph_us(fn, flush_buffer())
 
 
-def test_mxmoe_decode_bw(token, routing, quick=False):
+def test_mxmoe_decode_bw(token, routing):
     ref_weights, weights = base.get_weights()
     x, topk_w, topk_ids = base.make_routing(token, routing)
     s1, s2 = base.capture_stages(x, topk_w, topk_ids, weights)
@@ -141,8 +141,6 @@ def test_mxmoe_decode_bw(token, routing, quick=False):
 
     # GEMM1: the intermediate of each candidate against the served one, bitwise.
     g1_list = [k1_served] + [k for k in G1_CANDIDATES if k != k1_served]
-    if quick:
-        g1_list = [k1_served, with_hpf(k1_served), with_hpf(k1_served, "_ks3")]
     g1_ok = {}
     with base.sentinel_inter_buffers() as recorded:
         for k in g1_list:
@@ -151,10 +149,12 @@ def test_mxmoe_decode_bw(token, routing, quick=False):
                 stage1_call(s1, k)()
                 torch.cuda.synchronize()
                 g1_ok[k] = None
-            except Exception as e:  # keep sweeping; report the failure
+            except Exception as e:  # noqa: BLE001  # keep sweeping; report the failure
                 g1_ok[k] = f"{type(e).__name__}: {str(e)[:120]}"
             # One entry per candidate, None when it raised.
-            recorded[before:] = recorded[before : before + 1] if g1_ok[k] is None else [None]
+            recorded[before:] = (
+                recorded[before : before + 1] if g1_ok[k] is None else [None]
+            )
     served_inter = recorded[0]
     assert served_inter is not None, g1_ok[k1_served]
     for k, inter in zip(g1_list, recorded):
@@ -178,15 +178,27 @@ def test_mxmoe_decode_bw(token, routing, quick=False):
         if g1_ok[k] is not None and "differ" in g1_ok[k]:
             s2.args[6].zero_()
             out = chained(s1, s2, k, k2_served)()
-            if bool(torch.all((out.float() - served_layer.float()).abs() <= layer_bound)):
+            if bool(
+                torch.all((out.float() - served_layer.float()).abs() <= layer_bound)
+            ):
                 g1_ok[k] = None
     for k in g1_list:
         if g1_ok[k] is None:
             us, hot = timed(stage1_call(s1, k))
-            record("s1", k, us, hot, s1_bytes, served=k == k1_served, ok=True,
-                   bitwise=bitwise[k])
+            record(
+                "s1",
+                k,
+                us,
+                hot,
+                s1_bytes,
+                served=k == k1_served,
+                ok=True,
+                bitwise=bitwise[k],
+            )
         else:
-            record("s1", k, float("nan"), float("nan"), s1_bytes, ok=False, error=g1_ok[k])
+            record(
+                "s1", k, float("nan"), float("nan"), s1_bytes, ok=False, error=g1_ok[k]
+            )
 
     # GEMM2: each candidate on the served intermediate, within the atomic-order bound.
     a2, a2_scale = s1()
@@ -195,23 +207,25 @@ def test_mxmoe_decode_bw(token, routing, quick=False):
     row_max = served_out.float().abs().amax(dim=1, keepdim=True)
     bound = 2.0**-5 * row_max + 2.0**-6 * served_out.float().abs()
     g2_list = [k2_served] + [k for k in G2_CANDIDATES if k != k2_served]
-    if quick:
-        g2_list = g2_list[:4]
     g2_ok = {}
     for k in g2_list:
         try:
             out = stage2_out(s2, a2, a2_scale, k)
             diff = (out.float() - served_out.float()).abs()
-            g2_ok[k] = None if bool(torch.all(diff <= bound)) else (
-                f"outside atomic bound, max abs {diff.max().item():.3g}"
+            g2_ok[k] = (
+                None
+                if bool(torch.all(diff <= bound))
+                else (f"outside atomic bound, max abs {diff.max().item():.3g}")
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             g2_ok[k] = f"{type(e).__name__}: {str(e)[:120]}"
         if g2_ok[k] is None:
             us, hot = timed(stage2_call(s2, a2, a2_scale, k))
             record("s2", k, us, hot, s2_bytes, served=k == k2_served, ok=True)
         else:
-            record("s2", k, float("nan"), float("nan"), s2_bytes, ok=False, error=g2_ok[k])
+            record(
+                "s2", k, float("nan"), float("nan"), s2_bytes, ok=False, error=g2_ok[k]
+            )
 
     df = pd.DataFrame(rows)
     good = df[df["ok"].astype(bool)]
@@ -232,8 +246,17 @@ def test_mxmoe_decode_bw(token, routing, quick=False):
         ok1 = g1_ok.get(k1, "not swept")
         ok2 = g2_ok.get(k2, "not swept")
         if ok1 is not None or ok2 is not None:
-            record("all", name, float("nan"), float("nan"), total_bytes, ok=False,
-                   error=f"{ok1} / {ok2}", g1=short(k1), g2=short(k2))
+            record(
+                "all",
+                name,
+                float("nan"),
+                float("nan"),
+                total_bytes,
+                ok=False,
+                error=f"{ok1} / {ok2}",
+                g1=short(k1),
+                g2=short(k2),
+            )
             continue
         out = chained(s1, s2, k1, k2)
         s2.args[6].zero_()
@@ -241,10 +264,21 @@ def test_mxmoe_decode_bw(token, routing, quick=False):
         served_err = err if name == "served" else served_err
         ok = served_err is not None and err <= 1.25 * served_err + 2.0**-8
         us, hot = timed(out)
-        record("all", name, us, hot, total_bytes, ok=ok, ref_err=err,
-               g1=short(k1), g2=short(k2))
+        record(
+            "all",
+            name,
+            us,
+            hot,
+            total_bytes,
+            ok=ok,
+            ref_err=err,
+            g1=short(k1),
+            g2=short(k2),
+        )
     df = pd.DataFrame(rows)
-    df["served-served max abs"] = (served_out.float() - served_again.float()).abs().max().item()
+    df["served-served max abs"] = (
+        (served_out.float() - served_again.float()).abs().max().item()
+    )
     return df
 
 
@@ -255,26 +289,40 @@ def main():
     parser = argparse.ArgumentParser(
         description="per-stage bandwidth sweep of the served MXMOE decode path (K3.1 TP8)",
     )
-    parser.add_argument("-t", "--token", type=int, nargs="*",
-                        default=[6, 12, 18, 24, 30, 36, 42, 48], help="decode rows")
-    parser.add_argument("-r", "--routing", nargs="*", default=["uniform", "grouped"],
-                        choices=["uniform", "grouped"])
-    parser.add_argument("--quick", action="store_true",
-                        help="served, hpf and hpf+ks3 GEMM1, four GEMM2 names")
+    parser.add_argument(
+        "-t",
+        "--token",
+        type=int,
+        nargs="*",
+        default=[6, 12, 18, 24, 30, 36, 42, 48],
+        help="decode rows",
+    )
+    parser.add_argument(
+        "-r",
+        "--routing",
+        nargs="*",
+        default=["uniform", "grouped"],
+        choices=["uniform", "grouped"],
+    )
     parser.add_argument("-o", "--out", default=None, help="append rows as JSON lines")
     args = parser.parse_args()
     frames = []
     for routing, token in itertools.product(args.routing, args.token):
-        df = test_mxmoe_decode_bw(token, routing, quick=args.quick)
+        df = test_mxmoe_decode_bw(token, routing)
         frames.append(df)
         if args.out:
             with open(args.out, "a") as f:
-                for rec in df.to_dict(orient="records"):
-                    f.write(json.dumps(rec, default=str) + "\n")
+                f.writelines(
+                    json.dumps(rec, default=str) + "\n"
+                    for rec in df.to_dict(orient="records")
+                )
         aiter.logger.info(
             "decode bw token=%d %s (markdown):\n%s",
-            token, routing, df.drop(columns=["served-served max abs"]).to_markdown(
-                index=False, floatfmt=".2f"),
+            token,
+            routing,
+            df.drop(columns=["served-served max abs"]).to_markdown(
+                index=False, floatfmt=".2f"
+            ),
         )
     torch.cuda.synchronize()
     del frames
