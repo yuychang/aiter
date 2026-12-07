@@ -1711,7 +1711,9 @@ def gemm1_compile_plan(
 
     k_stages_override = k_stages
     if k_stages_override:
-        assert not (BM == 128 and BN != 256), "k_stages override needs kAStages > k_stages"
+        assert not (
+            BM == 128 and BN != 256
+        ), "k_stages override needs kAStages > k_stages"
         k_stages = k_stages_override
     else:
         k_stages = default_k_stages(

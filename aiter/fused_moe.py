@@ -4985,8 +4985,7 @@ def fused_moe_2stages(
         extra_stage2_args["reverse_sorted"] = reverse_sorted
     fused_decode_rows = (
         mxfp4_fused_decode_rows()
-        if stage1_func is _mxfp4_a4w4_stage1_fw
-        and stage2_func is _mxfp4_a4w4_stage2_fw
+        if stage1_func is _mxfp4_a4w4_stage1_fw and stage2_func is _mxfp4_a4w4_stage2_fw
         else None
     )
     if (
