@@ -5,8 +5,10 @@
 Kimi-K3.1 routed experts on one TP8 rank: 896 experts, top-16, hidden 3584,
 intermediate 384, MXFP4 weights with the gate/up-interleaved preshuffle, A8W4
 SiTUv2. The fused kernel runs GEMM1 unchanged, so its FP8 intermediate and E8M0
-scales must match the served GEMM1 to the bit; the output differs from the
-served output only by the order of the bf16 atomic adds.
+scales must match the served GEMM1 to the bit. The output is compared within a
+bound, not to the bit, because GEMM2's bf16 atomic adds land in any order: two
+runs of the served path on one input already differ in 23 to 56 percent of the
+elements (16 to 96 rows on gfx950, 20 runs a point).
 """
 
 import os
@@ -15,28 +17,28 @@ import os
 os.environ.setdefault("AITER_SITUV2_A8W4", "1")
 os.environ.setdefault("AITER_FLYDSL_FORCE", "1")
 
-import argparse  # noqa: E402
-import contextlib  # noqa: E402
-import functools  # noqa: E402
-import itertools  # noqa: E402
-import statistics  # noqa: E402
+import argparse
+import contextlib
+import functools
+import itertools
+import statistics
 
-import pandas as pd  # noqa: E402
-import torch  # noqa: E402
+import pandas as pd
+import torch
 
-import aiter  # noqa: E402
-import aiter.fused_moe as fm  # noqa: E402
-from aiter import ActivationType, QuantType, dtypes  # noqa: E402
-from aiter.jit.utils.chip_info import get_gfx_runtime  # noqa: E402
-from aiter.moev2.reference.torch_moe import (  # noqa: E402
+import aiter
+import aiter.fused_moe as fm
+from aiter import ActivationType, QuantType, dtypes
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.moev2.reference.torch_moe import (
     torch_moe_stage1,
     torch_moe_stage2,
 )
-from aiter.moev2.segments import mxmoe  # noqa: E402
-from aiter.ops.flydsl.moe_common import GateMode  # noqa: E402
-from aiter.ops.quant import per_1x32_f8_scale_f8_quant  # noqa: E402
-from aiter.ops.shuffle import shuffle_scale, shuffle_weight  # noqa: E402
-from aiter.test_common import benchmark, checkAllclose  # noqa: E402
+from aiter.moev2.segments import mxmoe
+from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.quant import per_1x32_f8_scale_f8_quant
+from aiter.ops.shuffle import shuffle_scale, shuffle_weight
+from aiter.test_common import benchmark, checkAllclose
 
 torch.set_default_device("cuda")
 
@@ -351,7 +353,9 @@ def test_mxmoe_fused_decode(token, routing):
     assert torch.all(diff <= bound), "fused output outside the atomic-order bound"
     ret["fused-served max abs"] = diff.max().item()
     ret["fused-served max rel(row)"] = row_rel_err(fused_out, served_a)
-    ret["served-served max abs"] = (served_a.float() - served_b.float()).abs().max().item()
+    ret["served-served max abs"] = (
+        (served_a.float() - served_b.float()).abs().max().item()
+    )
 
     ref_err = {
         "served_moe": row_rel_err(served_a, ref),
