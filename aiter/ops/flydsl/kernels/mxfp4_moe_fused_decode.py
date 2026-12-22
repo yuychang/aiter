@@ -15,6 +15,9 @@ counter of every active M block (``NUM_N1`` GEMM1 arrivals, then a top-up from
 the ``NUM_N2`` GEMM2 tiles), so the low bits are zero again at the next launch
 and the buffer is never reset. Two launches sharing one counter buffer must
 not overlap.
+
+The wait is bounded: a tile whose GEMM1 tiles never count in traps after
+``WAIT_DEADLINE_TICKS``.
 """
 
 import flydsl.compiler as flyc
@@ -31,15 +34,28 @@ READY_PERIOD = 1 << 16
 READY_STRIDE = 32
 # sc0|sc1: the intermediate is written through to memory for other XCDs.
 WRITE_THROUGH = 0x11
+# A GEMM2 tile waits only for GEMM1 tiles of its own launch on its own GPU, well
+# under a millisecond. Past 5 s of the 100 MHz clock they are not coming, and the
+# wait traps: that ends the process instead of hanging a server without a word.
+# A serving watchdog set to 10 s or more fires later than this.
+WAIT_DEADLINE_TICKS = 5 * 100_000_000
+# polls between two looks at the clock; must be a power of two
+WAIT_CHECK_POLLS = 64
 
 
 @flyc.jit
 def _wait_ready(addr_i64, need):
+    start = comm_ops.memrealtime()
+    polls = fx.Int32(0)
     cur = fx.Int32(comm_ops.load_i32_global_agent(addr_i64)) & fx.Int32(
         READY_PERIOD - 1
     )
     while cur < fx.Int32(need):
         rocdl.s_sleep(1)
+        polls = polls + fx.Int32(1)
+        if (polls & fx.Int32(WAIT_CHECK_POLLS - 1)) == fx.Int32(0):
+            if comm_ops.memrealtime() - start > fx.Int64(WAIT_DEADLINE_TICKS):
+                comm_ops._device_trap()
         cur = fx.Int32(comm_ops.load_i32_global_agent(addr_i64)) & fx.Int32(
             READY_PERIOD - 1
         )
