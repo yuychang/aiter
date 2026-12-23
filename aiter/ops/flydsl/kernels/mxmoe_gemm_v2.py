@@ -21,6 +21,7 @@ from flydsl.expr.typing import as_ir_value as _raw
 
 from .mxfp4_gemm_common import (
     _e8m0_from_amax,
+    _buffer_rsrc,
     _inline_dpp_pair_amax,
     _inline_dpp_quad_amax,
     _udiv,
@@ -169,6 +170,7 @@ def issue_a_load_lds_dt(
     K_BYTES,
     BM=32,
     resolved_rows=(),
+    cache_modifier=0,
 ):
     """A->LDS DMA for one K-tile; gemm2 A is the already-sorted row, OOB-zero via the flat buffer view bounds."""
     lanes_per_row = KH_TILE_A // 16  # 8 (fp4) / 16 (fp8)
@@ -207,9 +209,24 @@ def issue_a_load_lds_dt(
         off = fx.Int32(slot * (BM * KH_TILE_A)) + lds_row * KH_TILE_A
         # The byte offset is non-negative and 4-byte aligned; avoid signed-division fixup VGPRs.
         v_e = (voffset + kt * KH_TILE_A).shrui(fx.Int32(2))
-        fx.copy(
-            atom, src[v_e, None], lds_dma_dst(s_aq_base, off, elem_ty=T.i32, align=16)
-        )
+        if const_expr(cache_modifier):
+            # The copy atom takes no cache scope.
+            lds_ptr_ty = fx.PointerType.get(T.i32, fx.AddressSpace.Shared, 16)
+            fx.rocdl.raw_ptr_buffer_load_lds(
+                _buffer_rsrc(arg_aq, aq_num_records),
+                fx.inttoptr(lds_ptr_ty, fx.Int32(s_aq_base + off)).llvm_ptr,
+                16,
+                v_e << fx.Int32(2),
+                fx.Int32(0),
+                0,
+                aux=cache_modifier,
+            )
+        else:
+            fx.copy(
+                atom,
+                src[v_e, None],
+                lds_dma_dst(s_aq_base, off, elem_ty=T.i32, align=16),
+            )
 
 
 @flyc.jit
@@ -262,6 +279,7 @@ def gemm2_body_v2(
     arg_out_scale=None,
     g2_prefetch_ids=False,
     reduce_store_cache_modifier=None,
+    input_cache_modifier=0,
     resolved_input_rows=(),
     output_n_base=0,
     output_width=None,
@@ -345,6 +363,7 @@ def gemm2_body_v2(
             K_BYTES,
             BM=BM,
             resolved_rows=resolved_input_rows,
+            cache_modifier=input_cache_modifier,
         )
 
     def issue_a_ds_read(slot):
@@ -393,6 +412,9 @@ def gemm2_body_v2(
     # Scale words (e8m0): shared scale_view / copy atom for both A and B. A-scale is one
     # word per 32-row chunk, each view bounded to bytes remaining after its baked base.
     sc_copy_atom = fx.make_copy_atom(fx.rocdl.BufferCopy32b(0), 32)
+    a_sc_copy_atom = fx.make_copy_atom(
+        fx.rocdl.BufferCopy32b(input_cache_modifier), 32
+    )
 
     asc_per_mb = fx.Int32(kScaleSubBlocks) * kAS_per_chunk_dw * fx.Int32(4)
     asc_num = fx.Int64(i32_max_m_blocks) * fx.Int64(asc_per_mb)
@@ -427,7 +449,7 @@ def gemm2_body_v2(
         for sub in range_constexpr(kScaleSubBlocks):
             saf = fx.make_fragment_like(sc_frag_tmpl)
             fx.copy(
-                sc_copy_atom,
+                a_sc_copy_atom,
                 ascale_views[sub][lane_div_16, lane_mod_16, chunk_kt, None],
                 saf,
             )

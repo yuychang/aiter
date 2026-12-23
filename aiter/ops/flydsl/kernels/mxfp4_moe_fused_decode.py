@@ -34,6 +34,8 @@ READY_PERIOD = 1 << 16
 READY_STRIDE = 32
 # sc0|sc1: the intermediate is written through to memory for other XCDs.
 WRITE_THROUGH = 0x11
+# sc1: GEMM2 reads the intermediate past the L1 and L2 of its own XCD.
+DEVICE_COHERENT = 0x10
 # A GEMM2 tile waits only for GEMM1 tiles of its own launch on its own GPU, well
 # under a millisecond. Past 5 s of the 100 MHz clock they are not coming, and the
 # wait traps: that ends the process instead of hanging a server without a word.
@@ -88,6 +90,7 @@ def compile_mxfp4_moe_fused_decode(
     HIDDEN_MAX=8192,
     post_misched=False,
     poll_all_lanes=False,
+    coherent_inter=True,
 ):
     """Compile the fused BM16 FP8-intermediate decode kernel.
 
@@ -97,11 +100,13 @@ def compile_mxfp4_moe_fused_decode(
     standalone GEMM2 disables it at BM16, the standalone GEMM1 keeps it.
 
     ``poll_all_lanes``: every lane of a GEMM2 tile polls its ready counter with
-    a device-coherent load, with no barrier and no acquire fence. Plain loads
-    then see GEMM1's write-through stores because every 128-byte line of the
-    intermediate (6144 payload and 512 scale bytes per M block) belongs to one
-    M block, nothing reads it in this launch before its producers count in,
-    and the dispatch invalidates L2 at kernel start.
+    a device-coherent load, with no barrier and no acquire fence.
+
+    ``coherent_inter``: GEMM2 loads the intermediate device-coherent, as GEMM1
+    stores it. Without it a load may hit an old line: a 128-byte line of the
+    intermediate has two GEMM1 tiles as writers (payload tiles 2i and 2i + 1,
+    scale tiles i and i + 2), which can run on different XCDs, and one of those
+    XCDs may be the reader's. Off only to measure what the flag costs.
     """
     if BM != 16 or SBM != 16:
         raise AssertionError(f"fused decode needs BM=SBM=16, got BM={BM} SBM={SBM}")
@@ -142,7 +147,7 @@ def compile_mxfp4_moe_fused_decode(
         name = (
             f"mxmoe_fused_decode_{plan1.name_suffix}_bn2{BN2}_bk2{BK2}"
             f"{'_nt2' if use_nt2 else ''}{'' if post_misched else '_nopm'}"
-            f"{'_poll' if poll_all_lanes else ''}"
+            f"{'_poll' if poll_all_lanes else ''}{'_dc' if coherent_inter else ''}"
         )
 
         @flyc.kernel(name=name, known_block_size=[block_threads, 1, 1])
@@ -365,6 +370,7 @@ def compile_mxfp4_moe_fused_decode(
         g2_bf16_lds=g2_bf16_lds,
         out_dtype="bf16",
         _composition=compose,
+        _input_cache_modifier=DEVICE_COHERENT if coherent_inter else 0,
     )
     llvm_opts = dict(plan1.llvm_opts)
     llvm_opts.update(launch.compile_hints.get("llvm_options", {}))
