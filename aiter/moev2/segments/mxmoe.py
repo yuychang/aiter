@@ -779,6 +779,8 @@ def mxfp4_fused_decode_tuning():
     every GEMM2 lane polling. For experiments, ``AITER_MXMOE_FUSED_DECODE_BN1`` /
     ``_BN2`` replace the widths (0 takes the two-launch path's tuned one) and
     ``AITER_MXMOE_FUSED_DECODE_POLL=0`` polls from one lane behind an acquire fence.
+    ``AITER_MXMOE_FUSED_DECODE_COHERENT=0`` loads the intermediate without the device
+    scope, which can read it stale: only to time the difference.
     """
     env = os.environ.get
     return (
@@ -910,6 +912,7 @@ def _mxfp4_fused_decode_fw(
         g2_bf16_lds=p2["bf16_lds"],
         post_misched=post_misched,
         poll_all_lanes=poll,
+        coherent_inter=os.environ.get("AITER_MXMOE_FUSED_DECODE_COHERENT", "1") == "1",
     )
 
 
