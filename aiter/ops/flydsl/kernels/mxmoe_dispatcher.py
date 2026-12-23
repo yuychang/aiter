@@ -142,6 +142,7 @@ def compile_gemm2_a4w4_port(
     g2_prefetch_ids=False,
     _composition=None,
     _reduce_store_cache_modifier=None,
+    _input_cache_modifier=0,
     _input_row_resolver=None,
     _output_n_range=None,
     use_valid_token_count=False,
@@ -420,6 +421,7 @@ def compile_gemm2_a4w4_port(
                     k_bytes,
                     BM=BM,
                     resolved_rows=resolved_input_rows,
+                    cache_modifier=_input_cache_modifier,
                 )
 
         # Keep capacity for addressing and scheduling. Only atomic writes use
@@ -478,6 +480,7 @@ def compile_gemm2_a4w4_port(
                 g2_prefetch_ids=g2_prefetch_ids,
                 mn_idx=mn_idx,
                 reduce_store_cache_modifier=_reduce_store_cache_modifier,
+                input_cache_modifier=_input_cache_modifier,
                 resolved_input_rows=resolved_input_rows,
                 output_n_base=output_n_base,
                 output_width=output_width,

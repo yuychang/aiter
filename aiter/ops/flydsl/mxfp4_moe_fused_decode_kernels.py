@@ -39,6 +39,7 @@ def _get_compiled_fused_decode(
     g2_bf16_lds,
     post_misched,
     poll_all_lanes,
+    coherent_inter,
 ):
     from .kernels.mxfp4_moe_fused_decode import compile_mxfp4_moe_fused_decode
 
@@ -62,6 +63,7 @@ def _get_compiled_fused_decode(
         g2_bf16_lds=g2_bf16_lds,
         post_misched=post_misched,
         poll_all_lanes=poll_all_lanes,
+        coherent_inter=coherent_inter,
     )
 
 
@@ -124,6 +126,7 @@ def flydsl_mxfp4_moe_fused_decode(
     g2_bf16_lds,
     post_misched=False,
     poll_all_lanes=False,
+    coherent_inter=True,
     stream=None,
 ):
     """Run GEMM1 and the atomic GEMM2 of a BM16 FP8-intermediate MXMOE in one launch.
@@ -163,6 +166,7 @@ def flydsl_mxfp4_moe_fused_decode(
         g2_bf16_lds,
         bool(post_misched),
         bool(poll_all_lanes),
+        bool(coherent_inter),
     )
     g1_slots = gemm1_grid(n_tokens, BM, NE=NE, TOPK=topk, INTER=D_INTER, BN=BN1)
     # GEMM2 slot ids keep the hardware XCD (slot % 8) of their launch index.
